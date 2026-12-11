@@ -188,8 +188,11 @@ function brightness(n) {
   if (DIM_STATUSES.has(n.status)) b *= 0.35;
   return b;
 }
+// Subjects (not projects) are drawn small and unlit, so posts and projects carry the focus.
+const isTopic = (n) => n.type === 'subject' && n.kind !== 'project';
+const sizeScale = (n) => (isTopic(n) ? 0.5 : 1);
 // Only live work glows: posts lose their halo once resolved, answered, parked, archived, etc.
-const hasGlow = (n) => n.type !== 'post' || n.status === 'active';
+const hasGlow = (n) => !isTopic(n) && (n.type !== 'post' || n.status === 'active');
 function baseColor(n) {
   if (n.type === 'core') return CORE_COLOR;
   if (n.type === 'subject') return SUBJECT_COLORS[n.kind] || SUBJECT_COLORS.topic;
@@ -236,7 +239,10 @@ function linkColor(l) {
   const t = typeof l.target === 'object' ? l.target : state.nodes.get(l.target);
   const visible = s?._match && t?._match;
   const base = REL_COLORS[l.rel] || REL_COLORS.relates_to;
-  if (l.rel === 'about') return visible ? base : 'rgba(130,150,200,0.03)';
+  // 2D canvas lines are hairlines, so post→subject lines need more opacity there than in 3D.
+  if (l.rel === 'about') return visible ? (state.view === '2d' ? 'rgba(130,150,200,0.4)' : base) : 'rgba(130,150,200,0.03)';
+  // Subject→subject/project lines are structure, not content, so they stay in the background.
+  if (l.rel === 'part_of') return rgba(base, visible ? 0.5 : 0.04);
   if (l.rel === 'core') return visible ? 'rgba(255,214,140,0.5)' : 'rgba(255,214,140,0.06)';
   return visible ? base : rgba(base.startsWith('#') ? base : '#7f9bd6', 0.08);
 }
@@ -302,8 +308,8 @@ function makeGraph() {
     g = ForceGraph()(el)
       .backgroundColor('rgba(0,0,0,0)')
       .nodeCanvasObject(drawNode2D)
-      .nodePointerAreaPaint((n, color, ctx) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(n.x, n.y, Math.sqrt(nodeVal(n)) * 2 + 2, 0, 2 * Math.PI); ctx.fill(); })
-      .linkWidth((l) => (l.rel === 'about' ? 0.2 : l.rel === 'core' ? 0.4 : 0.6))
+      .nodePointerAreaPaint((n, color, ctx) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(n.x, n.y, radius2D(n) + 2, 0, 2 * Math.PI); ctx.fill(); })
+      .linkWidth((l) => (l.rel === 'about' ? 0.4 : l.rel === 'core' ? 0.4 : 0.6))
       .linkDirectionalArrowLength((l) => (l.rel === 'about' || l.rel === 'core' ? 0 : 3))
       .linkDirectionalParticles((l) => (l.rel === 'core' ? 2 : 0))
       .linkDirectionalParticleSpeed(0.0004)
@@ -324,9 +330,11 @@ function makeGraph() {
     .strength((l, i, all) => (l.rel === 'core' ? 0.6 : defaultStrength(l, i, all)));
   g.d3Force('charge').strength((n) => (n.type === 'core' ? -900 : n.type === 'subject' ? -160 : -25));
   state.graph = g;
+  // The libraries default to the window size at page load, so size each new graph (2D/3D toggle) now.
+  g.width(innerWidth).height(innerHeight);
   if (state.view === '3d') addStarfield(g.scene());
-  window.addEventListener('resize', () => g.width(innerWidth).height(innerHeight));
 }
+window.addEventListener('resize', () => { if (state.graph) state.graph.width(innerWidth).height(innerHeight); });
 
 // ---------- 3D stars ----------
 // Shared canvas textures (white, tinted per star via material colour).
@@ -350,9 +358,13 @@ function textures3D() {
     ctx.beginPath(); ctx.arc(s / 2, s / 2, s * 0.4, 0, 2 * Math.PI); ctx.stroke();
   });
   tex3D.sphere = new Galaxy3D.THREE.SphereGeometry(1, 16, 12);
+  // Posts are stars (as in 2D): a camera-facing sprite, so the shape reads from any angle.
+  tex3D.star = canvasTexture(128, (ctx, s) => {
+    ctx.fillStyle = 'white'; ctx.beginPath(); starPath(ctx, s / 2, s / 2 + s * 0.04, s * 0.48, s * 0.48 * STAR_INNER); ctx.fill();
+  });
   return tex3D;
 }
-function labelSprite(text) {
+function labelSprite(text, scale = 1) {
   const T = Galaxy3D.THREE;
   const font = 48, pad = 12;
   const c = document.createElement('canvas'); const ctx = c.getContext('2d');
@@ -364,12 +376,12 @@ function labelSprite(text) {
   const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace;
   // sizeAttenuation=false keeps labels readable at any zoom; scale is a fraction of the viewport.
   const sp = new T.Sprite(new T.SpriteMaterial({ map: t, transparent: true, depthWrite: false, sizeAttenuation: false }));
-  const h = 0.028; sp.scale.set(h * c.width / c.height, h, 1);
+  const h = 0.028 * scale; sp.scale.set(h * c.width / c.height, h, 1);
   sp.center.set(0.5, 1.15); // hang below the star
-  sp.userData.text = text;
+  sp.userData.text = text; sp.userData.scale = scale;
   return sp;
 }
-function starRadius(n) { return Math.cbrt(nodeVal(n)) * 2.1; }
+function starRadius(n) { return Math.cbrt(nodeVal(n)) * 2.1 * sizeScale(n); }
 function makeCore3D(n) {
   const T = Galaxy3D.THREE; const tx = textures3D();
   const group = new T.Group();
@@ -390,7 +402,9 @@ function makeStar3D(n) {
   if (n.type === 'core') return makeCore3D(n);
   const T = Galaxy3D.THREE; const tx = textures3D();
   const group = new T.Group();
-  const core = new T.Mesh(tx.sphere, new T.MeshBasicMaterial({ transparent: true }));
+  const core = n.type === 'post'
+    ? new T.Sprite(new T.SpriteMaterial({ map: tx.star, transparent: true, depthWrite: false }))
+    : new T.Mesh(tx.sphere, new T.MeshBasicMaterial({ transparent: true }));
   const glow = new T.Sprite(new T.SpriteMaterial({ map: tx.glow, blending: T.AdditiveBlending, depthWrite: false, transparent: true }));
   const ring = new T.Sprite(new T.SpriteMaterial({ map: tx.ring, depthWrite: false, transparent: true }));
   glow.raycast = () => {}; ring.raycast = () => {}; // halos shouldn't steal clicks from neighbours
@@ -405,7 +419,8 @@ function styleStar3D(n) {
   const color = baseColor(n);
   const b = brightness(n);
   const vis = n._match ? 1 : 0.06;
-  st.core.scale.setScalar(r);
+  // A star sprite of size s has its points at 0.48·s; size it like the 2D star (outer radius 1.35·r).
+  st.core.scale.setScalar(n.type === 'post' ? r * STAR_OUTER / 0.48 : r);
   st.core.material.color.set(color);
   st.core.material.opacity = Math.min(1, (0.35 + 0.65 * b) * vis);
   st.glow.material.color.set(color);
@@ -418,11 +433,12 @@ function styleStar3D(n) {
   if (showRing) {
     st.ring.material.color.set(authorColor(n.author_id));
     st.ring.material.opacity = Math.min(1, (0.4 + 0.6 * b) * vis);
-    st.ring.scale.setScalar(r * 3);
+    st.ring.scale.setScalar(r * (STAR_OUTER + 0.25) / 0.4); // ring texture radius is 0.4·size; clear of the points
   }
   if (n.type === 'subject') {
-    if (st.label && st.label.userData.text !== n.title) { st.group.remove(st.label); st.label.material.map.dispose(); st.label.material.dispose(); st.label = null; }
-    if (!st.label) { st.label = labelSprite(n.title); st.group.add(st.label); }
+    const ls = sizeScale(n);
+    if (st.label && (st.label.userData.text !== n.title || st.label.userData.scale !== ls)) { st.group.remove(st.label); st.label.material.map.dispose(); st.label.material.dispose(); st.label = null; }
+    if (!st.label) { st.label = labelSprite(n.title, ls); st.group.add(st.label); }
     st.label.position.set(0, -r, 0);
     st.label.material.opacity = n._match ? 0.9 : 0.1;
   }
@@ -459,6 +475,16 @@ function addStarfield(scene) {
   requestAnimationFrame(pulse);
 })();
 
+function radius2D(n) { return Math.sqrt(nodeVal(n)) * 2 * sizeScale(n); }
+// Five-pointed star for posts (2D and 3D): outer radius STAR_OUTER·r, inner STAR_INNER·outer.
+const STAR_OUTER = 1.35, STAR_INNER = 0.6 / 1.35;
+function starPath(ctx, x, y, outer, inner) {
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 ? inner : outer, ang = -Math.PI / 2 + (i * Math.PI) / 5;
+    ctx[i ? 'lineTo' : 'moveTo'](x + rad * Math.cos(ang), y + rad * Math.sin(ang));
+  }
+  ctx.closePath();
+}
 function drawNode2D(n, ctx, scale) {
   if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) return; // not laid out yet
   if (n.type === 'core') {
@@ -468,7 +494,7 @@ function drawNode2D(n, ctx, scale) {
     ctx.fillStyle = '#fff6e0'; ctx.beginPath(); ctx.arc(n.x, n.y, 6, 0, 2 * Math.PI); ctx.fill();
     return;
   }
-  const r = Math.sqrt(nodeVal(n)) * 2;
+  const r = radius2D(n);
   const color = baseColor(n);
   const a = (n._match ? 1 : 0.07) * brightness(n);
   // glow
@@ -479,14 +505,16 @@ function drawNode2D(n, ctx, scale) {
     ctx.fillStyle = glow;
     ctx.beginPath(); ctx.arc(n.x, n.y, r * 3.2, 0, 2 * Math.PI); ctx.fill();
   }
-  // core
+  // core: posts are five-pointed stars so they don't read as subjects (circles)
   ctx.fillStyle = rgba(color, Math.min(1, 0.25 + a));
-  ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 2 * Math.PI); ctx.fill();
+  ctx.beginPath();
+  if (n.type === 'post') starPath(ctx, n.x, n.y, r * STAR_OUTER, r * STAR_OUTER * STAR_INNER); else ctx.arc(n.x, n.y, r, 0, 2 * Math.PI);
+  ctx.fill();
   // ring: written by an agent on the user's behalf (paraphrased)
   if (n.type === 'post' && n.posted_as_user && !n.verbatim) {
     ctx.strokeStyle = rgba(authorColor(n.author_id), Math.min(1, 0.3 + a));
     ctx.lineWidth = Math.max(0.6, 1.4 / scale * 2);
-    ctx.beginPath(); ctx.arc(n.x, n.y, r + 1.6, 0, 2 * Math.PI); ctx.stroke();
+    ctx.beginPath(); ctx.arc(n.x, n.y, r * STAR_OUTER + 1.6, 0, 2 * Math.PI); ctx.stroke();
   }
   if (n.type === 'subject' && n._match && scale > 0.6) {
     ctx.font = `${Math.max(3, 11 / scale)}px system-ui, sans-serif`;
@@ -500,6 +528,7 @@ function render() {
   state.graph.graphData(graphData());
   // Existing 3D objects are reused across updates, so restyle them for changed status/activity.
   if (state.view === '3d') styleAll3D();
+  renderPostList();
 }
 function restyle() {
   if (!state.graph) return;
@@ -507,6 +536,7 @@ function restyle() {
   // Re-assigning accessors makes the graph re-evaluate colours without re-heating the layout.
   state.graph.nodeColor(nodeColor).linkColor(linkColor);
   if (state.view === '3d') { state.graph.linkDirectionalParticleColor(linkColor); styleAll3D(); }
+  renderPostList();
 }
 
 function flyTo(n) {
@@ -548,27 +578,102 @@ function chip(label, color, on, onclick) {
     color ? h('span', { class: 'dot', style: `background:${color}` }) : null, label);
 }
 function toggleIn(set, v) { set.has(v) ? set.delete(v) : set.add(v); }
+// Filters survive a reload; the search text and open panels don't.
+const FILTERS_KEY = 'mind.filters';
+const SINCE_VALUES = ['1', '7', '30', '90'];
+function saveFilters() {
+  const f = state.filters;
+  store.set(FILTERS_KEY, JSON.stringify({ hiddenAuthors: [...f.hiddenAuthors], hiddenKinds: [...f.hiddenKinds], hiddenStatuses: [...f.hiddenStatuses], subject: f.subject, since: f.since, hideAbout: f.hideAbout }));
+}
+function loadFilters() {
+  let s = null;
+  try { s = JSON.parse(store.get(FILTERS_KEY) || 'null'); } catch { /* corrupt: ignore */ }
+  if (!s || typeof s !== 'object') return;
+  const set = (v) => new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+  Object.assign(state.filters, {
+    hiddenAuthors: set(s.hiddenAuthors), hiddenKinds: set(s.hiddenKinds), hiddenStatuses: set(s.hiddenStatuses),
+    subject: typeof s.subject === 'string' ? s.subject : '', since: SINCE_VALUES.includes(s.since) ? s.since : '', hideAbout: s.hideAbout === true,
+  });
+  $('#f-since').value = state.filters.since; $('#f-hide-about').checked = state.filters.hideAbout;
+}
 function refreshFilterOptions() {
   const f = state.filters;
-  const toggle = (set, v) => () => { toggleIn(set, v); refreshFilterOptions(); restyle(); };
+  const toggle = (set, v) => () => { toggleIn(set, v); saveFilters(); refreshFilterOptions(); restyle(); };
   setKids($('#f-authors'), ...[...state.authors.values()].filter((a) => !a.revoked).map((a) =>
     chip(a.is_human ? `${a.name} (you)` : a.name, a.color, !f.hiddenAuthors.has(a.id), toggle(f.hiddenAuthors, a.id))));
   setKids($('#f-kinds'), ...KINDS.map((k) => chip(k, null, !f.hiddenKinds.has(k), toggle(f.hiddenKinds, k))));
   setKids($('#f-statuses'), ...STATUSES.map((st) => chip(st, null, !f.hiddenStatuses.has(st), toggle(f.hiddenStatuses, st))));
-  const sel = $('#f-subject'); const cur = sel.value;
+  const sel = $('#f-subject');
   const subjects = [...state.nodes.values()].filter((n) => n.type === 'subject').sort((a, b) => a.title.localeCompare(b.title));
+  // A saved subject that has since been deleted or merged would otherwise hide every post.
+  if (f.subject && !subjects.some((s) => s.id === f.subject)) { f.subject = ''; saveFilters(); }
   setKids(sel, h('option', { value: '' }, 'All subjects'), ...subjects.map((s) => h('option', { value: s.id }, (s.kind === 'project' ? '★ ' : '') + s.title)));
-  sel.value = cur;
+  sel.value = f.subject;
 }
-$('#f-subject').onchange = (e) => { state.filters.subject = e.target.value; restyle(); };
-$('#f-since').onchange = (e) => { state.filters.since = e.target.value; restyle(); };
-$('#f-hide-about').onchange = (e) => { state.filters.hideAbout = e.target.checked; render(); };
+$('#f-subject').onchange = (e) => { state.filters.subject = e.target.value; saveFilters(); restyle(); };
+$('#f-since').onchange = (e) => { state.filters.since = e.target.value; saveFilters(); restyle(); };
+$('#f-hide-about').onchange = (e) => { state.filters.hideAbout = e.target.checked; saveFilters(); render(); };
 $('#f-reset').onclick = () => {
   Object.assign(state.filters, { hiddenAuthors: new Set(), hiddenKinds: new Set(), hiddenStatuses: new Set(), subject: '', since: '' });
   $('#f-subject').value = ''; $('#f-since').value = ''; state.highlight = null; $('#search').value = '';
-  refreshFilterOptions(); restyle();
+  saveFilters(); refreshFilterOptions(); restyle();
 };
 $('#toggle-filters').onclick = () => { $('#filters').hidden = !$('#filters').hidden; };
+function setPostList(on) {
+  $('#f-list').checked = on; $('#post-list').hidden = !on; $('#filters').classList.toggle('with-list', on);
+}
+$('#f-list').onchange = (e) => { setPostList(e.target.checked); store.set('mind.postList', e.target.checked ? '1' : null); renderPostList(); };
+
+// Matching posts as a list: project → subject → posts (newest first). A post appears under every
+// subject it is attached to, and a subject under every project it is (indirectly) part of.
+function renderPostList() {
+  const box = $('#post-list'); if (box.hidden) return;
+  const f = state.filters;
+  const parents = new Map();
+  for (const e of state.edges) {
+    if (e.rel !== 'part_of' || state.nodes.get(e.source)?.type !== 'subject') continue;
+    if (!parents.has(e.source)) parents.set(e.source, []);
+    parents.get(e.source).push(e.target);
+  }
+  const projectsOf = (id) => {
+    const out = new Set(), seen = new Set(), todo = [...(parents.get(id) || [])];
+    while (todo.length) {
+      const p = todo.pop(); if (seen.has(p)) continue; seen.add(p);
+      const n = state.nodes.get(p); if (!n) continue;
+      if (n.kind === 'project') out.add(p); else todo.push(...(parents.get(p) || []));
+    }
+    return [...out];
+  };
+  const postsOf = new Map();
+  for (const n of state.nodes.values()) {
+    if (n.type !== 'post' || !n._match) continue;
+    for (const s of n._subjects) { if (!postsOf.has(s)) postsOf.set(s, []); postsOf.get(s).push(n); }
+  }
+  for (const ps of postsOf.values()) ps.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const shown = (s) => !f.subject || s.id === f.subject;
+  const byTitle = (a, b) => a.title.localeCompare(b.title);
+  const groups = new Map(); const other = [];
+  for (const s of [...state.nodes.values()].filter((n) => isTopic(n) && postsOf.has(n.id) && shown(n)).sort(byTitle)) {
+    const ps = projectsOf(s.id);
+    if (!ps.length) other.push(s);
+    for (const p of ps) { if (!groups.has(p)) groups.set(p, []); groups.get(p).push(s); }
+  }
+  const postItem = (n) => h('li', {}, refLink({ id: n.id, title: n.title }),
+    h('div', { class: 'meta' }, h('span', { class: `tag kind kind-${n.kind}` }, n.kind), statusTag(n),
+      authorBadge(n.author_id, n.posted_as_user, n.verbatim), h('span', { class: 'tag', title: 'created' }, fmtDate(n.created_at))));
+  const postList = (ps) => h('ul', { class: 'list post-list' }, ps.map(postItem));
+  const subjectBlock = (s) => h('div', { class: 'pl-subject' }, h('div', { class: 'pl-h' }, refLink({ id: s.id, title: s.title }), h('small', {}, postsOf.get(s.id).length)), postList(postsOf.get(s.id)));
+  const out = [];
+  const projects = [...state.nodes.values()].filter((n) => n.type === 'subject' && n.kind === 'project').sort(byTitle);
+  for (const p of projects) {
+    const own = shown(p) ? postsOf.get(p.id) || [] : [];
+    const subs = groups.get(p.id) || [];
+    if (!own.length && !subs.length) continue;
+    out.push(h('section', { class: 'pl-project' }, h('h4', {}, '★ ', refLink({ id: p.id, title: p.title })), own.length ? postList(own) : null, subs.map(subjectBlock)));
+  }
+  if (other.length) out.push(h('section', { class: 'pl-project' }, h('h4', {}, 'Other subjects'), other.map(subjectBlock)));
+  setKids(box, h('h3', {}, 'Posts'), ...(out.length ? out : [h('p', { class: 'muted' }, 'No posts match the filters.')]));
+}
 
 // ---------- search ----------
 let searchTimer, searchSeq = 0;
@@ -1132,6 +1237,8 @@ async function boot() {
   const id = idFromPath(); if (id) goTo(id, { delayFly: 1500 });
 }
 (async function start() {
+  loadFilters();
+  setPostList(store.get('mind.postList') === '1');
   const v = store.get('mind.view'); if (v === '2d') { state.view = '2d'; $('#view-3d').classList.remove('on'); $('#view-2d').classList.add('on'); }
   state.token = store.get('mind.token');
   if (!state.token) { showLogin(); } else {
